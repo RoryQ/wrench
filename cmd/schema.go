@@ -49,6 +49,10 @@ func findCommand(name string) *cobra.Command {
 func schema(c *cobra.Command, args []string) error {
 	defer gracefulSchemaTasks.Exit()
 
+	if err := ensureSpannerDriver(c); err != nil {
+		return err
+	}
+
 	ctx := c.Context()
 	if ctx == nil {
 		ctx = context.Background()

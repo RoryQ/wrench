@@ -32,6 +32,7 @@ type queryExecutor interface {
 	queryLock(ctx context.Context, sql string, params ...bq.QueryParameter) (lockID string, expiry time.Time, found bool, err error)
 	queryHistory(ctx context.Context, sql string, params ...bq.QueryParameter) ([]migration.MigrationHistoryRecord, error)
 	queryRepeatableHistory(ctx context.Context, sql string, params ...bq.QueryParameter) ([]migration.RepeatableMigrationHistoryRecord, error)
+	querySchemaObjects(ctx context.Context, sql string) ([]schemaObjectRow, error)
 	close() error
 }
 
@@ -193,6 +194,10 @@ func (e *bqExecutor) queryHistory(ctx context.Context, sql string, params ...bq.
 
 func (e *bqExecutor) queryRepeatableHistory(ctx context.Context, sql string, params ...bq.QueryParameter) ([]migration.RepeatableMigrationHistoryRecord, error) {
 	return querySlice[migration.RepeatableMigrationHistoryRecord](ctx, e, sql, params...)
+}
+
+func (e *bqExecutor) querySchemaObjects(ctx context.Context, sql string) ([]schemaObjectRow, error) {
+	return querySlice[schemaObjectRow](ctx, e, sql)
 }
 
 // Client is a BigQuery migration driver implementing migration.Driver and migration.ScriptModeDriver.

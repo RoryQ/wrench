@@ -32,11 +32,12 @@ type fakeExecutor struct {
 	versionFound      bool
 	lockID            string
 	lockExpiry        time.Time
-	lockFound         bool
-	lockErr           error
-	history           []migration.MigrationHistoryRecord
-	repeatableHistory []migration.RepeatableMigrationHistoryRecord
-	closed            bool
+	lockFound            bool
+	lockErr              error
+	history              []migration.MigrationHistoryRecord
+	repeatableHistory    []migration.RepeatableMigrationHistoryRecord
+	querySchemaObjectsFn func(sql string) ([]schemaObjectRow, error)
+	closed               bool
 }
 
 func (f *fakeExecutor) tableExists(_ context.Context, tableName string) (bool, error) {
@@ -68,6 +69,14 @@ func (f *fakeExecutor) queryHistory(_ context.Context, _ string, _ ...bq.QueryPa
 
 func (f *fakeExecutor) queryRepeatableHistory(_ context.Context, _ string, _ ...bq.QueryParameter) ([]migration.RepeatableMigrationHistoryRecord, error) {
 	return f.repeatableHistory, nil
+}
+
+func (f *fakeExecutor) querySchemaObjects(_ context.Context, sql string) ([]schemaObjectRow, error) {
+	f.queries = append(f.queries, recordedQuery{sql: sql})
+	if f.querySchemaObjectsFn != nil {
+		return f.querySchemaObjectsFn(sql)
+	}
+	return nil, nil
 }
 
 func (f *fakeExecutor) close() error {

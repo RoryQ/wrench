@@ -663,7 +663,11 @@ func TestEnsureMigrationTable(t *testing.T) {
 			t.Fatalf("failed to ensure migration table: %v", err)
 		}
 
-		if client.tableExists(ctx, migrationTable+historyStr) == false {
+		exists, err := client.tableExists(ctx, migrationTable+historyStr)
+		if err != nil {
+			t.Fatalf("failed to check history table existence: %v", err)
+		}
+		if !exists {
 			t.Fatal("failed to create history table")
 		}
 	})
@@ -878,7 +882,11 @@ func TestUpgrade(t *testing.T) {
 		if err := client.EnsureMigrationTable(ctx, migrationTable); err != nil {
 			t.Fatalf("failed to recreate migration table: %v", err)
 		}
-		if client.tableExists(ctx, upgradeIndicator) == false {
+		exists, err := client.tableExists(ctx, upgradeIndicator)
+		if err != nil {
+			t.Fatalf("failed to check upgrade indicator existence: %v", err)
+		}
+		if !exists {
 			t.Error("upgrade indicator should exist")
 		}
 		if _, err := client.UpgradeExecuteMigrations(ctx, migrations, len(migrations), migrationTable, nil, false); err != nil {
@@ -893,7 +901,11 @@ func TestUpgrade(t *testing.T) {
 		if len(expected) != len(actual) {
 			t.Error("missing versions in backfilled history")
 		}
-		if client.tableExists(ctx, upgradeIndicator) == true {
+		exists, err = client.tableExists(ctx, upgradeIndicator)
+		if err != nil {
+			t.Fatalf("failed to check upgrade indicator existence: %v", err)
+		}
+		if exists {
 			t.Error("upgrade indicator should be dropped")
 		}
 
@@ -1532,4 +1544,127 @@ func newFile(t *testing.T, dir, fileName string, content []byte) {
 
 	_, err = file.Write(content)
 	require.NoError(t, err)
+}
+
+func TestClient_SetupMigrationLock(t *testing.T) {
+	ctx := t.Context()
+	client, done := testClientWithDatabase(t, ctx)
+	defer done()
+
+	const lockTable = "SchemaMigrationsLock"
+
+	// Initial setup creates table and inserts NULL lock row.
+	require.NoError(t, client.SetupMigrationLock(ctx, lockTable))
+
+	// Re-running on an already-unlocked (NULL) row must succeed without decode errors.
+	require.NoError(t, client.SetupMigrationLock(ctx, lockTable))
+
+	// Acquire lock, then force-clear it via SetupMigrationLock.
+	lock, err := client.GetMigrationLock(ctx, lockTable, "holder-1")
+	require.NoError(t, err)
+	require.True(t, lock.Success)
+
+	require.NoError(t, client.SetupMigrationLock(ctx, lockTable))
+
+	// Another process should now be able to acquire the cleared lock.
+	lock2, err := client.GetMigrationLock(ctx, lockTable, "holder-2")
+	require.NoError(t, err)
+	defer lock2.Release()
+	assert.True(t, lock2.Success)
+	assert.Equal(t, "holder-2", lock2.LockIdentifier)
+}
+
+func TestClient_GetMigrationLock_ContentionAndCanceledContextRelease(t *testing.T) {
+	ctx := t.Context()
+	client, done := testClientWithDatabase(t, ctx)
+	defer done()
+
+	const lockTable = "SchemaMigrationsLock"
+	require.NoError(t, client.SetupMigrationLock(ctx, lockTable))
+
+	lockCtx, cancel := context.WithCancel(ctx)
+	lock1, err := client.GetMigrationLock(lockCtx, lockTable, "proc-1")
+	require.NoError(t, err)
+	require.True(t, lock1.Success)
+	assert.Equal(t, "proc-1", lock1.LockIdentifier)
+	assert.False(t, lock1.Expiry.IsZero())
+
+	// Second caller sees contention and its Release is a no-op.
+	lock2, err := client.GetMigrationLock(ctx, lockTable, "proc-2")
+	require.NoError(t, err)
+	assert.False(t, lock2.Success)
+	assert.Equal(t, "proc-1", lock2.LockIdentifier)
+	lock2.Release()
+
+	// Lock should still be held by proc-1 after lock2.Release().
+	lock3, err := client.GetMigrationLock(ctx, lockTable, "proc-3")
+	require.NoError(t, err)
+	assert.False(t, lock3.Success)
+	assert.Equal(t, "proc-1", lock3.LockIdentifier)
+
+	// Canceling lock1's context before Release() must still release the lock.
+	cancel()
+	lock1.Release()
+
+	lock4, err := client.GetMigrationLock(ctx, lockTable, "proc-4")
+	require.NoError(t, err)
+	defer lock4.Release()
+	assert.True(t, lock4.Success)
+	assert.Equal(t, "proc-4", lock4.LockIdentifier)
+}
+
+func TestClient_ApplyDML_BatchUpdate(t *testing.T) {
+	ctx := t.Context()
+	client, done := testClientWithDatabase(t, ctx)
+	defer done()
+
+	require.NoError(t, client.ApplyDDL(ctx, []string{
+		"CREATE TABLE Items (ID INT64 NOT NULL, Name STRING(100)) PRIMARY KEY (ID)",
+	}, nil))
+
+	// Empty statements slice is a no-op.
+	n, err := client.ApplyDML(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), n)
+
+	// Single statement uses tx.Update.
+	n, err = client.ApplyDML(ctx, []string{
+		"INSERT INTO Items (ID, Name) VALUES (1, 'one')",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+
+	// Multiple statements use tx.BatchUpdate and sum affected row counts.
+	n, err = client.ApplyDML(ctx, []string{
+		"INSERT INTO Items (ID, Name) VALUES (2, 'two')",
+		"INSERT INTO Items (ID, Name) VALUES (3, 'three')",
+		"UPDATE Items SET Name = 'updated' WHERE ID >= 2",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), n)
+}
+
+func TestClient_TruncateAllTables(t *testing.T) {
+	ctx := t.Context()
+	client, done := testClientWithDatabase(t, ctx)
+	defer done()
+
+	require.NoError(t, client.EnsureMigrationTable(ctx, "SchemaMigrations"))
+	require.NoError(t, client.setSchemaMigrationVersion(ctx, 1, false, "SchemaMigrations"))
+	require.NoError(t, client.ApplyDDL(ctx, []string{
+		"CREATE TABLE Users (ID INT64 NOT NULL) PRIMARY KEY (ID)",
+	}, nil))
+	_, err := client.ApplyDML(ctx, []string{"INSERT INTO Users (ID) VALUES (1), (2)"})
+	require.NoError(t, err)
+
+	require.NoError(t, client.TruncateAllTables(ctx))
+
+	count, err := spannerz.ReadColumnSQL[int64](ctx, client.spannerClient.Single(), "SELECT COUNT(*) FROM Users")
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), count)
+
+	v, dirty, err := client.GetSchemaMigrationVersion(ctx, "SchemaMigrations")
+	require.NoError(t, err)
+	assert.Equal(t, uint(1), v)
+	assert.False(t, dirty)
 }

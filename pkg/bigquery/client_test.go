@@ -227,6 +227,18 @@ func TestHelpers(t *testing.T) {
 	assert.Equal(t, "SELECT 1;\nSELECT 2", migrationSQL(&migration.Migration{
 		Statements: []string{"SELECT 1", "SELECT 2"},
 	}))
+	assert.Equal(t, "-- header comment\nSELECT 1;", migrationSQL(&migration.Migration{
+		RawSQL: "  -- header comment\nSELECT 1;  ",
+	}))
+	assert.Equal(t, "", migrationSQL(&migration.Migration{
+		RawSQL: "-- only a single-line comment",
+	}))
+	assert.Equal(t, "", migrationSQL(&migration.Migration{
+		RawSQL: "# hash comment\n/* block comment */\n-- don't run\n;",
+	}))
+	assert.Equal(t, "", migrationSQL(&migration.Migration{
+		Statements: []string{"-- comment only"},
+	}))
 }
 
 func TestEnsureMigrationTable_FirstRunInitializesLock(t *testing.T) {
@@ -402,6 +414,28 @@ func TestExecuteMigrations(t *testing.T) {
 		assert.Equal(t, "INSERT INTO users VALUES (1);", exec.queries[1].sql)
 		assert.Contains(t, exec.queries[2].sql, "BEGIN TRANSACTION;")
 	})
+
+	t.Run("applies comment-only migration without executing empty SQL", func(t *testing.T) {
+		exec := &fakeExecutor{
+			tables: map[string]bool{"SchemaMigrationsHistory": true},
+		}
+		c := newTestClient(exec)
+
+		err := c.ExecuteMigrations(t.Context(), migration.Migrations{
+			{
+				Version:  1,
+				Name:     "noop",
+				FileName: "000001_noop.sql",
+				RawSQL:   "-- intentionally empty\n/* nothing to execute */\n# still a comment\n",
+			},
+		}, migration.ExecuteOptions{Limit: -1, VersionTableName: "SchemaMigrations"})
+		require.NoError(t, err)
+
+		// Only the dirty=true and dirty=false tracking transactions should run; no migration SQL query.
+		require.Len(t, exec.queries, 2)
+		assert.Contains(t, exec.queries[0].sql, "BEGIN TRANSACTION;")
+		assert.Contains(t, exec.queries[1].sql, "BEGIN TRANSACTION;")
+	})
 }
 
 func TestExecuteRepeatableMigrations(t *testing.T) {
@@ -435,6 +469,28 @@ func TestExecuteRepeatableMigrations(t *testing.T) {
 		require.Len(t, exec.queries, 2)
 		assert.Equal(t, "CREATE OR REPLACE VIEW v AS SELECT 2;", exec.queries[0].sql)
 		assert.Contains(t, exec.queries[1].sql, "MERGE `my-project.my_dataset.SchemaMigrationsRepeatableHistory`")
+	})
+
+	t.Run("applies comment-only repeatable migration without executing empty SQL", func(t *testing.T) {
+		exec := &fakeExecutor{
+			tables: map[string]bool{"SchemaMigrationsRepeatableHistory": true},
+		}
+		c := newTestClient(exec)
+
+		err := c.ExecuteRepeatableMigrations(t.Context(), migration.Migrations{
+			{
+				Name:         "noop_view",
+				FileName:     "R__noop_view.sql",
+				IsRepeatable: true,
+				Checksum:     "abc",
+				RawSQL:       "-- placeholder repeatable migration\n",
+			},
+		}, "SchemaMigrationsRepeatableHistory", migration.ExecuteOptions{})
+		require.NoError(t, err)
+
+		// Only the repeatable history MERGE should run; no migration SQL query.
+		require.Len(t, exec.queries, 1)
+		assert.Contains(t, exec.queries[0].sql, "MERGE `my-project.my_dataset.SchemaMigrationsRepeatableHistory`")
 	})
 }
 

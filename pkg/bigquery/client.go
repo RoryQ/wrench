@@ -749,8 +749,17 @@ func (c *Client) upsertRepeatableHistory(ctx context.Context, tableName, name, c
 }
 
 func migrationSQL(m *migration.Migration) string {
+	var sql string
 	if m.RawSQL != "" {
-		return strings.TrimSpace(m.RawSQL)
+		sql = strings.TrimSpace(m.RawSQL)
+	} else {
+		sql = strings.TrimSpace(strings.Join(m.Statements, ";\n"))
 	}
-	return strings.TrimSpace(strings.Join(m.Statements, ";\n"))
+	if sql == "" {
+		return ""
+	}
+	if stripped, err := migration.RemoveCommentsAndTrim(sql); err == nil && strings.Trim(stripped, "; \t\r\n") == "" {
+		return ""
+	}
+	return sql
 }

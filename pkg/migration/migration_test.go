@@ -66,3 +66,19 @@ func TestLoadMigrationsWithOptions_RawScriptLineEndings(t *testing.T) {
 
 	assert.Equal(t, msLF[0].Checksum, msCRLF[0].Checksum)
 }
+
+func TestLoadMigrationsWithOptions_RawScriptCommentOnly(t *testing.T) {
+	dir := t.TempDir()
+
+	commentOnly := "-- single line comment\n# hash comment\n/* block comment */\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "000001_noop.sql"), []byte(commentOnly), 0o644))
+
+	ms, err := LoadMigrationsWithOptions(dir, LoadOptions{RawScript: true})
+	require.NoError(t, err)
+	require.Len(t, ms, 1)
+
+	assert.Equal(t, uint(1), ms[0].Version)
+	assert.Equal(t, commentOnly, ms[0].RawSQL)
+	assert.Empty(t, ms[0].Statements)
+	assert.NotEmpty(t, ms[0].Checksum)
+}

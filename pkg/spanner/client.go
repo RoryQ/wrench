@@ -649,6 +649,10 @@ func (c *Client) ApplyDDLFile(ctx context.Context, ddl []byte, placeholderOption
 }
 
 func (c *Client) ApplyDDL(ctx context.Context, statements []string, protoDescriptors []byte) error {
+	if len(statements) == 0 {
+		return nil
+	}
+
 	req := &databasepb.UpdateDatabaseDdlRequest{
 		Database:         c.config.URL(),
 		Statements:       statements,

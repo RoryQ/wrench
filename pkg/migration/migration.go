@@ -230,7 +230,9 @@ func LoadMigrationsWithOptions(dir string, opts LoadOptions) (Migrations, error)
 			}
 			rawSQL = sqlContent
 			if trimmed := strings.TrimSpace(sqlContent); trimmed != "" {
-				statements = []string{trimmed}
+				if stripped, err := RemoveCommentsAndTrim(trimmed); err != nil || strings.Trim(stripped, "; \t\r\n") != "" {
+					statements = []string{trimmed}
+				}
 			}
 
 			hash := sha256.New()

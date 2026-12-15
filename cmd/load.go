@@ -23,12 +23,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 
+	"github.com/roryq/wrench/pkg/bigquery"
+	"github.com/roryq/wrench/pkg/migration"
 	"github.com/roryq/wrench/pkg/spanner"
 
 	"github.com/spf13/cobra"
@@ -57,16 +60,44 @@ var loadDiscreteCmd = &cobra.Command{
 	RunE:  loadDiscrete,
 }
 
-func load(c *cobra.Command, args []string) error {
-	ctx := context.Background()
+type schemaLoader interface {
+	LoadDDL(ctx context.Context) ([]byte, error)
+	LoadDDLs(ctx context.Context) ([]migration.SchemaDDL, error)
+	Close() error
+}
+
+func newSchemaLoader(ctx context.Context, c *cobra.Command) (schemaLoader, []string, *spanner.Client, error) {
+	selectedDriver, err := resolveDriver(c)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if selectedDriver == driverBigQuery {
+		client, err := newBigQueryClient(ctx, c)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return client, bigquery.AllObjectTypes, nil, nil
+	}
 
 	client, err := newSpannerClient(ctx, c)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	spannerDirs := append([]string{dirStaticData}, spanner.AllObjectTypes...)
+	return client, spannerDirs, client, nil
+}
+
+func load(c *cobra.Command, args []string) error {
+	ctx := context.Background()
+
+	loader, _, _, err := newSchemaLoader(ctx, c)
+	if err != nil {
 		return err
 	}
-	defer client.Close()
+	defer func() { _ = loader.Close() }()
 
-	ddl, err := client.LoadDDL(ctx)
+	ddl, err := loader.LoadDDL(ctx)
 	if err != nil {
 		return &Error{
 			err: err,
@@ -88,14 +119,29 @@ func load(c *cobra.Command, args []string) error {
 func loadDiscrete(c *cobra.Command, args []string) error {
 	ctx := context.Background()
 
-	client, err := newSpannerClient(ctx, c)
+	loader, objectTypes, spannerClient, err := newSchemaLoader(ctx, c)
 	if err != nil {
 		return err
 	}
-	defer client.Close()
+	defer func() { _ = loader.Close() }()
+
+	// Validate static data config before mutating the output directory.
+	config, err := readStaticDataTablesFile(staticDataTablesFilePath(c))
+	if err != nil {
+		return &Error{
+			err: err,
+			cmd: c,
+		}
+	}
+	if spannerClient == nil && len(config.StaticDataTables) > 0 {
+		return &Error{
+			err: fmt.Errorf("static data export is not supported for the bigquery driver"),
+			cmd: c,
+		}
+	}
 
 	// load and write ddls
-	ddls, err := client.LoadDDLs(ctx)
+	ddls, err := loader.LoadDDLs(ctx)
 	if err != nil {
 		return &Error{
 			err: err,
@@ -103,7 +149,7 @@ func loadDiscrete(c *cobra.Command, args []string) error {
 		}
 	}
 
-	if err := clearSchemaDir(c); err != nil {
+	if err := clearSchemaDir(c, objectTypes); err != nil {
 		return &Error{
 			err: err,
 			cmd: c,
@@ -118,15 +164,12 @@ func loadDiscrete(c *cobra.Command, args []string) error {
 		}
 	}
 
-	// load and write static data
-	config, err := readStaticDataTablesFile(staticDataTablesFilePath(c))
-	if err != nil {
-		return &Error{
-			err: err,
-			cmd: c,
-		}
+	if spannerClient == nil {
+		return nil
 	}
-	datas, err := client.LoadStaticDatas(ctx, config.StaticDataTables, config.CustomOrderBy)
+
+	// load and write static data
+	datas, err := spannerClient.LoadStaticDatas(ctx, config.StaticDataTables, config.CustomOrderBy)
 	if err != nil {
 		return &Error{
 			err: err,
@@ -205,7 +248,7 @@ func readTxtFile(filePath string) ([]string, error) {
 	return tables, nil
 }
 
-func writeDDL(ddl spanner.SchemaDDL, schemaDir string) error {
+func writeDDL(ddl migration.SchemaDDL, schemaDir string) error {
 	parent := filepath.Join(schemaDir, ddl.ObjectType)
 	file := filepath.Join(parent, ddl.Filename)
 	if err := mkdir(parent); err != nil {
@@ -240,10 +283,8 @@ func schemaDirPath(c *cobra.Command) string {
 	return outputDirPath(c)
 }
 
-func clearSchemaDir(c *cobra.Command) error {
-	knownObjectTypes := append([]string{dirStaticData}, spanner.AllObjectTypes...)
-
-	for _, target := range knownObjectTypes {
+func clearSchemaDir(c *cobra.Command, dirs []string) error {
+	for _, target := range dirs {
 		path := filepath.Join(schemaDirPath(c), target)
 		if err := os.RemoveAll(path); err != nil {
 			return err
